@@ -30,6 +30,9 @@ Example rows (made-up data, from the test suite):
 - **Nothing is dropped silently.** An email with no invoice number is recorded as `NEEDS REVIEW`.
 - **Duplicates** are matched on Gmail message ID, and on vendor plus invoice number.
 - **Amounts** are taken from the most trusted label first (amount due, then amount paid, grand total, total). Subtotals are ignored. `1,234.56` and `1.234,56` are both read correctly.
+- **PDF tables** that list their labels before their values (`Subtotal Tax Total ... $90.00 $9.00 $99.00`) are read as a table, so the total is the last value, not the first.
+- **Receipts without an invoice number** are recorded under their order or confirmation number.
+- **Forwarded emails** are recorded under the original sender, not the person who forwarded them.
 - **Email is untrusted input.** Every text cell is written as plain text, so an email containing `=IMPORTXML(...)` cannot run a formula in your sheet.
 - **Time limit.** Apps Script stops a run at 6 minutes. The script saves its place at 5.5 minutes and continues on the next run.
 - **Temporary errors** are retried with increasing waits.
