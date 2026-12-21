@@ -93,6 +93,9 @@ test('a forwarded email is recorded under the original sender', () => {
   const fwd = '---------- Forwarded message ---------\nFrom: Example Shop <receipts@shop.example>\nDate: Tue\nSubject: Receipt\n';
   assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'Fwd: Your Example Shop receipt #1111-2222', fwd), 'receipts@shop.example');
   assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'FW: Receipt', '-----Original Message-----\nFrom: billing@shop.example\n'), 'billing@shop.example');
+  const wrapped = '---------- Forwarded message ----------\nFrom: *shop.example <http://shop.example>* <\nReceipts+acct_1@pay.example>\nDate: Tue\nTo: <me@example.com>\n';
+  assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'Fwd: Receipt', wrapped), 'receipts+acct_1@pay.example');
+  assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'Fwd: Receipt', '---------- Forwarded message ---------\nFrom: Example Shop\nDate: Tue\nTo: me@example.com'), 'me@example.com', 'no address in From');
   assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'Fwd: Receipt', 'no header here'), 'me@example.com');
   assert.strictEqual(app.vendorOf_('Shop <billing@shop.example>', 'Receipt', fwd), 'billing@shop.example', 'not a forward');
 });

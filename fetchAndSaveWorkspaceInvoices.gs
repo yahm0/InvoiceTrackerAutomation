@@ -704,8 +704,11 @@ function extractEmailAddress_(fromField) {
  */
 function vendorOf_(fromField, subject, body) {
   if (/^\s*fwd?\s*:/i.test(subject || '')) {
-    var original = (body || '').match(/-{3,}\s*(?:Forwarded message|Original Message)\s*-{3,}[\s\S]{0,200}?\bFrom:[ \t]*([^\r\n]*@[^\r\n]*)/i);
-    if (original) return extractEmailAddress_(original[1]);
+    // The From header can wrap, and can hold a link before the address, so read up to the
+    // next header and take the last address in it
+    var header = (body || '').match(/-{3,}\s*(?:Forwarded message|Original Message)\s*-{3,}[\s\S]{0,200}?\bFrom:([\s\S]{0,300}?)(?:\n[ \t]*(?:Date|Sent|To|Subject):|$)/i);
+    var addresses = header && header[1].match(/[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+/g);
+    if (addresses) return addresses[addresses.length - 1].toLowerCase();
   }
   return extractEmailAddress_(fromField);
 }
