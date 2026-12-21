@@ -18,10 +18,11 @@
     "ScriptApp": "readonly",
     "PropertiesService": "readonly",
     "MimeType": "readonly",
+    "Session": "readonly",
     "console": "readonly"
   },
   "rules": {
-    "no-unused-vars": ["warn", { "varsIgnorePattern": "^(fetchAndSaveWorkspaceInvoices|installTrigger|removeTrigger|listAllLabels|validateConfig_)$" }],
+    "no-unused-vars": ["warn", { "varsIgnorePattern": "^(fetchAndSaveWorkspaceInvoices|installTrigger|setup|removeTrigger|listAllLabels|validateConfig_)$" }],
     "no-undef": "error",
     "no-redeclare": "error",
     "eqeqeq": ["error", "always"],
