@@ -5,13 +5,12 @@
 // Script Properties take precedence; these values are only used as fallbacks.
 
 const SPREADSHEET_ID = getConfig_('SPREADSHEET_ID', 'YOUR_SPREADSHEET_ID_HERE');
-const SHEET_NAME = getConfig_('SHEET_NAME', 'Workspace Invoices Tracker');
-const LABEL_NAME = getConfig_('LABEL_NAME', 'Workspace Invoices');
+const SHEET_NAME = getConfig_('SHEET_NAME', 'Invoice Tracker');
+const LABEL_NAME = getConfig_('LABEL_NAME', 'Invoices');
 const FOLDER_ID = getConfig_('FOLDER_ID', 'YOUR_GOOGLE_DRIVE_FOLDER_ID_HERE');
-// Allowed sender email addresses. Add any invoice senders you want to process.
-// Leave empty [] to accept invoices from ANY sender that has the Gmail label applied.
-// In Script Properties, store as comma-separated: "a@b.com,c@d.com"
-const SENDER_EMAILS = getConfigArray_('SENDER_EMAILS', ['payments-noreply@google.com']);
+// Optional sender allow-list, comma-separated in Script Properties: "a@b.com,c@d.com".
+// Empty means every message with the Gmail label is processed.
+const SENDER_EMAILS = getConfigArray_('SENDER_EMAILS', []).map(function(s) { return s.toLowerCase(); });
 const RECIPIENT_EMAIL = getConfig_('RECIPIENT_EMAIL', 'YOUR_EMAIL_ADDRESS_HERE');
 
 // Date range: only process emails from the last year
@@ -58,16 +57,23 @@ var COLUMNS = {
   DESCRIPTION: 6,
   RECEIPT_LINK: 7,
   PDF_TEXT: 8,
-  MESSAGE_ID: 9
+  MESSAGE_ID: 9,
+  VENDOR: 10
 };
 
 var COLUMN_HEADERS = [
   'Invoice Number', 'Date', 'Vendor Ref', 'Service',
   'Amount', 'Currency', 'Description', 'Receipt Link',
-  'PDF Text', 'Message ID'
+  'PDF Text', 'Message ID', 'Vendor'
 ];
 
 var COLUMN_COUNT = COLUMN_HEADERS.length;
+
+// Written in the Invoice Number column when no number could be found.
+var NEEDS_REVIEW = 'NEEDS REVIEW';
+
+// Google Sheets rejects cells over 50,000 characters, which would fail the whole batch.
+var MAX_CELL_CHARS = 49000;
 
 // Currency symbol to ISO 4217 code mapping
 var CURRENCY_SYMBOLS = {
@@ -79,7 +85,8 @@ var CURRENCY_SYMBOLS = {
 };
 
 // ISO 4217 currency code detection pattern
-var CURRENCY_CODE_PATTERN = /\b(USD|EUR|GBP|JPY|CAD|AUD|INR|CHF|NZD|SEK|NOK|DKK|BRL|MXN|KRW|SGD|HKD)\b/i;
+var CURRENCY_CODES = 'USD|EUR|GBP|JPY|CAD|AUD|INR|CHF|NZD|SEK|NOK|DKK|BRL|MXN|KRW|SGD|HKD';
+var CURRENCY_CODE_PATTERN = new RegExp('\\b(' + CURRENCY_CODES + ')\\b', 'i');
 
 // Supported attachment MIME types
 var SUPPORTED_MIME_TYPES = [
@@ -89,40 +96,34 @@ var SUPPORTED_MIME_TYPES = [
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 ];
 
-// Invoice number extraction patterns (tried in order — first match wins)
+// Invoice number patterns, most specific first. A number must contain a digit,
+// so "Invoice number is in the PDF" does not match.
+var ID_TOKEN = '((?=[\\w\\-/]*\\d)\\w[\\w\\-/]*)';
 var INVOICE_NUMBER_PATTERNS = [
-  /Invoice\s*number\s*[:\-]?\s*([\w\-]+)/i,
-  /Invoice\s*#\s*([\w\-]+)/i,
-  /Invoice\s*ID\s*[:\-]?\s*([\w\-]+)/i,
-  /Invoice\s*No\.?\s*[:\-]?\s*([\w\-]+)/i,
-  /Inv[.\s#\-]+([\w\-]+)/i,
-  /Bill\s*(?:number|#|No\.?)\s*[:\-]?\s*([\w\-]+)/i,
-  /Reference\s*(?:number|#|No\.?)\s*[:\-]?\s*([\w\-]+)/i
-];
+  '\\bInvoice\\s*(?:number|no\\.?|ID|#)\\s*(?:is\\s+)?[:#\\-]?\\s*' + ID_TOKEN,
+  '\\b(INV[\\-_]?\\d[\\w\\-]*)',
+  '\\b(?:Bill|Receipt)\\s*(?:number|no\\.?|#)\\s*[:#\\-]?\\s*' + ID_TOKEN,
+  '\\bReference\\s*(?:number|no\\.?|#)\\s*[:#\\-]?\\s*' + ID_TOKEN,
+  '\\bInv(?:oice)?[.\\s#:]+' + ID_TOKEN
+].map(function(p) { return new RegExp(p, 'i'); });
 
-// Amount extraction regex patterns (currency-agnostic)
-// Standard format: 1,234.56 or 1234.56
-var AMOUNT_PATTERNS_STANDARD = [
-  /Total\s+in\s+\w{3}[\s\S]*?[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d,]+\.\d{1,2})/i,
-  /Amount\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d,]+\.\d{1,2})/i,
-  /Total\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d,]+\.\d{1,2})/i,
-  /Amount\s*Due\s*[:\-]?\s*\w{0,3}\s*([\d,]+\.\d{1,2})/i,
-  /Balance\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d,]+\.\d{1,2})/i,
-  /Grand\s*Total\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d,]+\.\d{1,2})/i
-];
+// Money: a currency marker with any number, or a bare number with two decimals.
+var CURRENCY_MARK = '(?:(?:US|CA|AU|NZ|HK|SG|C|A)?[$\\u20AC\\u00A3\\u00A5\\u20B9]|(?:' + CURRENCY_CODES + ')\\b)';
+var NUMBER = '\\d(?:[\\d.,]*\\d)?';
+var MONEY = '(-?)(?:(?:' + CURRENCY_MARK + '\\s*){1,2}(-?' + NUMBER + ')|(-?\\d[\\d.,]*[.,]\\d{2})(?![\\d%])|(-?' +
+  NUMBER + ')\\s*' + CURRENCY_MARK + ')';
 
-// European format: 1.234,56
-var AMOUNT_PATTERNS_EUROPEAN = [
-  /Total\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d.]+,\d{2})/i,
-  /Amount\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d.]+,\d{2})/i,
-  /Balance\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]?\s*([\d.]+,\d{2})/i
-];
-
-// Whole number amounts (no decimals): $1,234 or $1234
-var AMOUNT_PATTERNS_WHOLE = [
-  /Total\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]\s*([\d,]+)(?!\.\d)/i,
-  /Amount\s*[:\-]?\s*[$\u20AC\u00A3\u00A5\u20B9]\s*([\d,]+)(?!\.\d)/i
-];
+// Labels in the order they are trusted. "Subtotal" and "Total tax" never match.
+var AMOUNT_PATTERNS = [
+  '(?:total\\s+)?(?:amount|balance|total)\\s+(?:due|payable)',
+  '(?:total\\s+)?(?:amount|total)\\s+(?:paid|charged)',
+  '(?:grand|invoice)\\s+total',
+  '(?<!\\bsub[\\s\\-])total(?:\\s+amount)?',
+  'amount',
+  'balance'
+].map(function(label) {
+  return new RegExp('\\b' + label + '(?:\\s+in\\s+[A-Z]{3})?\\s*(?:\\([A-Z]{3}\\)\\s*)?(?::\\s*|-\\s+)?' + MONEY, 'gi');
+});
 
 // Script-scoped log buffer (flushed to Logs sheet at end of run)
 var logBuffer_ = [];
@@ -376,7 +377,7 @@ function fetchAndSaveWorkspaceInvoices() {
     log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Drive folder accessed successfully.');
 
     var existingData = loadExistingData_(sheet);
-    log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Loaded ' + existingData.invoiceNumbers.size + ' existing invoice records for duplicate checking.');
+    log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Loaded ' + existingData.messageIds.size + ' existing invoice records for duplicate checking.');
 
     // Load checkpoint for resumption after a previous timeout
     var checkpoint = loadCheckpoint_();
@@ -428,39 +429,43 @@ function fetchAndSaveWorkspaceInvoices() {
         }
 
         try {
-          var body = message.getPlainBody();
           var messageId = message.getId();
-          var invoiceNumber = extractInvoiceNumber_(body);
+          if (existingData.messageIds.has(messageId)) continue;
 
-          if (invoiceNumber === 'N/A') {
-            log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Invoice number not found in message ' + (messageIndex + 1) + '. Skipping.');
+          var body = message.getPlainBody() || '';
+          var invoiceNumber = extractInvoiceNumber_(message.getSubject()) || extractInvoiceNumber_(body);
+
+          // Check before the slow PDF conversion when the number is already known
+          if (isDuplicate_(existingData, senderEmail, invoiceNumber)) {
+            log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Invoice ' + invoiceNumber + ' from ' + senderEmail + ' already exists. Skipping.');
             continue;
           }
 
-          // Check duplicates against pre-loaded data AND newly collected rows
-          if (isDuplicate_(existingData, newRows, invoiceNumber, messageId)) {
-            log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Invoice ' + invoiceNumber + ' or Message ID ' + messageId + ' already exists. Skipping.');
-            continue;
-          }
-
-          var vendorRef = extractVendorRef_(body);
-          var service = extractService_(body);
-          var amountFromBody = extractAmountFromText_(body);
           var pdfText = extractTextFromPDF_(message, folder);
-          var amountFromPDF = amountFromBody !== 0 ? 0 : extractAmountFromText_(pdfText);
-          var amount = amountFromBody !== 0 ? amountFromBody : amountFromPDF;
-          var currency = detectCurrency_(body) || detectCurrency_(pdfText) || DEFAULT_CURRENCY;
-          var description = extractDescription_(body);
+          if (!invoiceNumber) {
+            invoiceNumber = extractInvoiceNumber_(pdfText);
+            if (isDuplicate_(existingData, senderEmail, invoiceNumber)) {
+              log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Invoice ' + invoiceNumber + ' from ' + senderEmail + ' already exists. Skipping.');
+              continue;
+            }
+          }
+          if (!invoiceNumber) {
+            log_('WARN', 'fetchAndSaveWorkspaceInvoices', 'No invoice number in message ' + messageId + '. Logged as ' + NEEDS_REVIEW + '.');
+          }
 
+          var amount = extractAmountFromText_(body) || extractAmountFromText_(pdfText);
+          var currency = detectCurrency_(body) || detectCurrency_(pdfText) || DEFAULT_CURRENCY;
           var receiptLink = saveAttachmentsToDrive_(message, folder);
 
-          var row = buildRow_(invoiceNumber, message.getDate(), vendorRef, service,
-            amount, currency, description, receiptLink, pdfText, messageId);
+          newRows.push(buildRow_(invoiceNumber || NEEDS_REVIEW, messageDate, extractVendorRef_(body),
+            extractService_(body), amount, currency, extractDescription_(body), receiptLink,
+            pdfText, messageId, senderEmail));
 
-          newRows.push(row);
+          existingData.messageIds.add(messageId);
+          if (invoiceNumber) existingData.invoiceKeys.add(invoiceKey_(senderEmail, invoiceNumber));
           processedCount++;
           lastProcessedMessageId = messageId;
-          log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Queued Invoice ' + invoiceNumber + ' (' + currency + ' ' + amount + ') for batch write.');
+          log_('INFO', 'fetchAndSaveWorkspaceInvoices', 'Queued Invoice ' + (invoiceNumber || NEEDS_REVIEW) + ' (' + currency + ' ' + amount + ') for batch write.');
 
         } catch (msgError) {
           log_('ERROR', 'fetchAndSaveWorkspaceInvoices', 'Error processing message: ' + msgError);
@@ -502,8 +507,8 @@ function fetchAndSaveWorkspaceInvoices() {
     var hasErrors = errors.length > 0;
     var notificationType = timedOut ? 'Partial Run' : (hasErrors ? 'Completed with Errors' : 'Success');
 
-    // Only send success notifications if configured to do so
-    if (hasErrors || timedOut || NOTIFY_ON_SUCCESS) {
+    // Stay quiet on scheduled runs that found nothing new
+    if (hasErrors || timedOut || (NOTIFY_ON_SUCCESS && processedCount > 0)) {
       sendNotification_(notificationType, notificationBody);
     }
 
@@ -525,7 +530,7 @@ function fetchAndSaveWorkspaceInvoices() {
  * Single source of truth for column ordering.
  * @return {Array} A row array matching the sheet column layout.
  */
-function buildRow_(invoiceNumber, date, vendorRef, service, amount, currency, description, receiptLink, pdfText, messageId) {
+function buildRow_(invoiceNumber, date, vendorRef, service, amount, currency, description, receiptLink, pdfText, messageId, vendor) {
   var row = new Array(COLUMN_COUNT);
   row[COLUMNS.INVOICE_NUMBER] = invoiceNumber;
   row[COLUMNS.DATE] = date;
@@ -537,7 +542,19 @@ function buildRow_(invoiceNumber, date, vendorRef, service, amount, currency, de
   row[COLUMNS.RECEIPT_LINK] = receiptLink;
   row[COLUMNS.PDF_TEXT] = pdfText;
   row[COLUMNS.MESSAGE_ID] = messageId;
-  return row;
+  row[COLUMNS.VENDOR] = vendor;
+  return row.map(safeCell_);
+}
+
+/**
+ * Makes email text safe to write to a cell. The leading apostrophe forces plain text,
+ * so "=IMPORTXML(...)" is not run as a formula and "00123" or "2026-01" is not converted.
+ * @param {*} value - Any cell value. Numbers and dates pass through.
+ * @return {*} The value to write.
+ */
+function safeCell_(value) {
+  if (typeof value !== 'string' || value === '') return value;
+  return "'" + value.substring(0, MAX_CELL_CHARS);
 }
 
 // ==== Core Helper Functions ====
@@ -597,62 +614,41 @@ function fetchAllThreads_(label) {
 }
 
 /**
- * Loads existing invoice numbers and message IDs from the sheet using Set for O(1) lookups.
- * Only reads the two columns needed (invoice number and message ID).
+ * Loads what is already in the sheet, for duplicate checking.
  * @param {Sheet} sheet - The Google Sheet to read from.
- * @return {{invoiceNumbers: Set, messageIds: Set}} Existing data for duplicate checking.
+ * @return {{invoiceKeys: Set, messageIds: Set}} Existing vendor/invoice keys and message IDs.
  */
 function loadExistingData_(sheet) {
-  var lastRow = sheet.getLastRow();
-  if (lastRow < 2) {
-    return { invoiceNumbers: new Set(), messageIds: new Set() };
-  }
+  var existing = { invoiceKeys: new Set(), messageIds: new Set() };
+  var numRows = sheet.getLastRow() - 1;
+  if (numRows < 1) return existing;
 
-  var numRows = lastRow - 1;
+  var column = function(index) {
+    return withRetry_('sheet.getValues', function() {
+      return sheet.getRange(2, index + 1, numRows, 1).getValues();
+    }).map(function(row) { return String(row[0]).replace(/^'/, ''); });
+  };
+  var numbers = column(COLUMNS.INVOICE_NUMBER);
+  var vendors = column(COLUMNS.VENDOR);
 
-  // Read only the two columns we need: invoice number (col 1) and message ID (col 10)
-  var invoiceCol = withRetry_('sheet.getValues(invoiceNumbers)', function() {
-    return sheet.getRange(2, COLUMNS.INVOICE_NUMBER + 1, numRows, 1).getValues();
+  column(COLUMNS.MESSAGE_ID).forEach(function(id) { if (id) existing.messageIds.add(id); });
+  numbers.forEach(function(number, i) {
+    if (number && number !== NEEDS_REVIEW) existing.invoiceKeys.add(invoiceKey_(vendors[i], number));
   });
-  var messageIdCol = withRetry_('sheet.getValues(messageIds)', function() {
-    return sheet.getRange(2, COLUMNS.MESSAGE_ID + 1, numRows, 1).getValues();
-  });
+  return existing;
+}
 
-  var invoiceNumbers = new Set();
-  var messageIds = new Set();
-
-  for (var i = 0; i < numRows; i++) {
-    if (invoiceCol[i][0]) invoiceNumbers.add(String(invoiceCol[i][0]));
-    if (messageIdCol[i][0]) messageIds.add(String(messageIdCol[i][0]));
-  }
-
-  return { invoiceNumbers: invoiceNumbers, messageIds: messageIds };
+/** Two vendors can both issue invoice "1001", so the key includes the sender. */
+function invoiceKey_(vendor, invoiceNumber) {
+  return vendor + '|' + invoiceNumber;
 }
 
 /**
- * Checks if an invoice number or message ID already exists.
- * Uses Set.has() for O(1) lookups against existing sheet data,
- * and linear scan for the (typically small) in-memory newRows buffer.
- * @param {{invoiceNumbers: Set, messageIds: Set}} existingData - Pre-loaded sheet data.
- * @param {Array[]} newRows - Rows collected in this run but not yet written.
- * @param {string} invoiceNumber - Invoice number to check.
- * @param {string} messageId - Message ID to check.
- * @return {boolean} True if duplicate found.
+ * Checks whether this vendor's invoice is already recorded.
+ * @return {boolean} False when the invoice number is unknown.
  */
-function isDuplicate_(existingData, newRows, invoiceNumber, messageId) {
-  if (existingData.invoiceNumbers.has(String(invoiceNumber)) ||
-      existingData.messageIds.has(String(messageId))) {
-    return true;
-  }
-
-  for (var i = 0; i < newRows.length; i++) {
-    if (newRows[i][COLUMNS.INVOICE_NUMBER] === invoiceNumber ||
-        newRows[i][COLUMNS.MESSAGE_ID] === messageId) {
-      return true;
-    }
-  }
-
-  return false;
+function isDuplicate_(existingData, vendor, invoiceNumber) {
+  return Boolean(invoiceNumber) && existingData.invoiceKeys.has(invoiceKey_(vendor, invoiceNumber));
 }
 
 /**
@@ -681,23 +677,20 @@ function sendNotification_(type, body) {
  */
 function extractEmailAddress_(fromField) {
   var match = fromField.match(/<(.+)>/);
-  return match && match[1] ? match[1] : fromField;
+  return (match ? match[1] : fromField).trim().toLowerCase();
 }
 
 /**
- * Extracts invoice number from email body text using multiple patterns.
- * Tries patterns in priority order — first match wins.
- * @param {string} body - The email body text.
- * @return {string} The invoice number or 'N/A' if not found.
+ * Extracts an invoice number. The first matching pattern wins.
+ * @param {string} text - Subject, email body or PDF text.
+ * @return {string} The invoice number, or '' if none was found.
  */
-function extractInvoiceNumber_(body) {
-  if (!body) return 'N/A';
-
-  for (var i = 0; i < INVOICE_NUMBER_PATTERNS.length; i++) {
-    var match = body.match(INVOICE_NUMBER_PATTERNS[i]);
-    if (match && match[1]) return match[1];
+function extractInvoiceNumber_(text) {
+  for (var i = 0; text && i < INVOICE_NUMBER_PATTERNS.length; i++) {
+    var match = text.match(INVOICE_NUMBER_PATTERNS[i]);
+    if (match) return match[1];
   }
-  return 'N/A';
+  return '';
 }
 
 /**
@@ -730,39 +723,33 @@ function extractService_(body) {
 }
 
 /**
- * Extracts a monetary amount from text using multiple regex patterns.
- * Supports standard (1,234.56), European (1.234,56), and whole-number formats.
- * @param {string} text - The text to search for amounts.
- * @return {number} The extracted amount or 0 if not found.
+ * Extracts the amount next to the most trusted label. Zero amounts are passed over,
+ * because a paid invoice often shows "Amount due $0.00" beside its real total.
+ * @param {string} text - The text to search.
+ * @return {number} The amount, or 0 if none was found.
  */
 function extractAmountFromText_(text) {
-  if (!text) return 0;
-
-  // Try standard format first (most common)
-  for (var i = 0; i < AMOUNT_PATTERNS_STANDARD.length; i++) {
-    var match = text.match(AMOUNT_PATTERNS_STANDARD[i]);
-    if (match && match[1]) {
-      return parseFloat(match[1].replace(/,/g, ''));
+  for (var i = 0; text && i < AMOUNT_PATTERNS.length; i++) {
+    var matches = Array.from(text.matchAll(AMOUNT_PATTERNS[i]));
+    for (var j = 0; j < matches.length; j++) {
+      var m = matches[j];
+      var amount = parseMoney_(m[2] || m[3] || m[4]);
+      if (amount) return m[1] ? -amount : amount;
     }
   }
-
-  // Try European format (1.234,56)
-  for (var j = 0; j < AMOUNT_PATTERNS_EUROPEAN.length; j++) {
-    var euroMatch = text.match(AMOUNT_PATTERNS_EUROPEAN[j]);
-    if (euroMatch && euroMatch[1]) {
-      return parseFloat(euroMatch[1].replace(/\./g, '').replace(',', '.'));
-    }
-  }
-
-  // Try whole number format ($1,234 without decimals)
-  for (var k = 0; k < AMOUNT_PATTERNS_WHOLE.length; k++) {
-    var wholeMatch = text.match(AMOUNT_PATTERNS_WHOLE[k]);
-    if (wholeMatch && wholeMatch[1]) {
-      return parseFloat(wholeMatch[1].replace(/,/g, ''));
-    }
-  }
-
   return 0;
+}
+
+/**
+ * Parses 1,234.56, 1.234,56, 1234,56 and 1,234.
+ * The last separator is the decimal point unless exactly three digits follow it.
+ * @param {string} raw - Digits with separators and an optional minus sign.
+ * @return {number} The parsed value.
+ */
+function parseMoney_(raw) {
+  var decimals = raw.match(/[.,](\d{1,2})$/);
+  var whole = decimals ? raw.slice(0, -decimals[0].length) : raw;
+  return parseFloat(whole.replace(/[.,]/g, '') + (decimals ? '.' + decimals[1] : ''));
 }
 
 /**
@@ -790,7 +777,7 @@ function detectCurrency_(text) {
 
   // Priority 1: "Total in XXX" pattern (strongest signal for Google invoices)
   var totalInMatch = text.match(/Total\s+in\s+([A-Z]{3})/i);
-  if (totalInMatch && totalInMatch[1]) {
+  if (totalInMatch && CURRENCY_CODE_PATTERN.test(totalInMatch[1])) {
     return totalInMatch[1].toUpperCase();
   }
 
@@ -889,21 +876,21 @@ function extractTextViaVision_(pdfBlob) {
 
 /**
  * Saves supported attachments from a message to a Google Drive folder.
- * Checks for existing files by name to prevent duplicates on re-runs.
+ * File names start with the message ID, so two vendors' "invoice.pdf" stay separate
+ * and a re-run finds the file it already saved.
  * @param {GmailMessage} message - The Gmail message with attachments.
  * @param {Folder} folder - The Google Drive folder to save to.
  * @return {string} Comma-separated URLs of saved files.
  */
 function saveAttachmentsToDrive_(message, folder) {
-  var attachments = message.getAttachments();
-  if (attachments.length === 0) return '';
-
+  // Inline images are logos and signatures, not receipts
+  var attachments = message.getAttachments({ includeInlineImages: false });
   var receiptLinks = [];
 
-  attachments.forEach(function(attachment) {
+  attachments.forEach(function(attachment, index) {
     var mimeType = attachment.getContentType();
     if (SUPPORTED_MIME_TYPES.indexOf(mimeType) !== -1) {
-      var fileName = attachment.getName();
+      var fileName = message.getId() + '-' + index + '-' + attachment.getName();
 
       // Check if file already exists in folder to prevent duplicates on re-run
       var existing = folder.getFilesByName(fileName);
@@ -915,7 +902,7 @@ function saveAttachmentsToDrive_(message, folder) {
       }
 
       var file = withRetry_('folder.createFile', function() {
-        return folder.createFile(attachment);
+        return folder.createFile(attachment.copyBlob().setName(fileName));
       });
       receiptLinks.push(file.getUrl());
       log_('INFO', 'saveAttachmentsToDrive_', 'Saved attachment: ' + fileName);
@@ -929,36 +916,30 @@ function saveAttachmentsToDrive_(message, folder) {
 
 /**
  * Extracts text from PDF attachments by converting them to Google Docs via Drive API.
- * Creates a temporary folder under the configured Drive folder, converts PDFs,
- * extracts text, then cleans up. Uses finally blocks to ensure cleanup on error.
+ * The temporary Doc is always moved to the trash, even on error.
  * @param {GmailMessage} message - The Gmail message with PDF attachments.
- * @param {Folder} parentFolder - The parent Drive folder for temp storage.
+ * @param {Folder} folder - Drive folder that briefly holds the converted Doc.
  * @return {string} Extracted text from all PDF attachments.
  */
-function extractTextFromPDF_(message, parentFolder) {
-  var attachments = message.getAttachments();
-  if (attachments.length === 0) return '';
-
+function extractTextFromPDF_(message, folder) {
   var extractedText = '';
-  var tempFolder = getOrCreateTempFolder_(parentFolder);
 
-  attachments.forEach(function(attachment) {
+  message.getAttachments().forEach(function(attachment) {
     if (attachment.getContentType() !== 'application/pdf') return;
 
     var attachmentText = '';
-    var tempFile = null;
     var docFileId = null;
 
     try {
-      tempFile = tempFolder.createFile(attachment);
-
+      // In Drive API v3 the Google Docs mimeType is what requests the conversion
       var resource = {
-        title: attachment.getName(),
-        mimeType: MimeType.GOOGLE_DOCS
+        name: attachment.getName(),
+        mimeType: MimeType.GOOGLE_DOCS,
+        parents: [folder.getId()]
       };
 
       var docFile = withRetry_('Drive.Files.create', function() {
-        return Drive.Files.create(resource, tempFile.getBlob(), { convert: true });
+        return Drive.Files.create(resource, attachment.copyBlob());
       });
       docFileId = docFile.id;
 
@@ -969,12 +950,6 @@ function extractTextFromPDF_(message, parentFolder) {
     } catch (pdfError) {
       log_('ERROR', 'extractTextFromPDF_', 'Drive conversion error: ' + pdfError);
     } finally {
-      // Always clean up temp files, even on error
-      try {
-        if (tempFile) tempFile.setTrashed(true);
-      } catch (cleanupError) {
-        log_('WARN', 'extractTextFromPDF_', 'Failed to trash temp file: ' + cleanupError);
-      }
       try {
         if (docFileId) DriveApp.getFileById(docFileId).setTrashed(true);
       } catch (cleanupError) {
@@ -1001,18 +976,31 @@ function extractTextFromPDF_(message, parentFolder) {
   return extractedText.trim();
 }
 
+// ==== One-Time Setup ====
+
 /**
- * Gets or creates the temporary PDF folder under the specified parent folder.
- * Uses the parent folder to avoid global Drive searches.
- * @param {Folder} parentFolder - The parent Drive folder.
- * @return {Folder} The temporary folder for PDF processing.
+ * Creates the spreadsheet, Drive folder and Gmail label, and saves their IDs in
+ * Script Properties. Run once from the editor. Safe to re-run: existing values are kept.
  */
-function getOrCreateTempFolder_(parentFolder) {
-  var existingFolders = parentFolder.getFoldersByName('TempPDF');
-  if (existingFolders.hasNext()) {
-    return existingFolders.next();
+function setup() {
+  var props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('SPREADSHEET_ID')) {
+    props.setProperty('SPREADSHEET_ID', SpreadsheetApp.create('Invoice Tracker').getId());
   }
-  return parentFolder.createFolder('TempPDF');
+  if (!props.getProperty('FOLDER_ID')) {
+    props.setProperty('FOLDER_ID', DriveApp.createFolder('Invoice Attachments').getId());
+  }
+  if (!props.getProperty('RECIPIENT_EMAIL')) {
+    props.setProperty('RECIPIENT_EMAIL', Session.getEffectiveUser().getEmail());
+  }
+  if (!GmailApp.getUserLabelByName(LABEL_NAME)) {
+    GmailApp.createLabel(LABEL_NAME);
+  }
+
+  var spreadsheet = SpreadsheetApp.openById(props.getProperty('SPREADSHEET_ID'));
+  getOrCreateMainSheet_(spreadsheet);
+  Logger.log('Ready. Sheet: ' + spreadsheet.getUrl());
+  Logger.log('Next: in Gmail, add a filter that applies the label "' + LABEL_NAME + '" to your invoices.');
 }
 
 // ==== Trigger Management ====
