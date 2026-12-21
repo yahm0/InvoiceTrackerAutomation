@@ -104,6 +104,8 @@ var INVOICE_NUMBER_PATTERNS = [
   '\\b(INV[\\-_]?\\d[\\w\\-]*)',
   '\\b(?:Bill|Receipt)\\s*(?:number|no\\.?|#)\\s*[:#\\-]?\\s*' + ID_TOKEN,
   '\\bReference\\s*(?:number|no\\.?|#)\\s*[:#\\-]?\\s*' + ID_TOKEN,
+  // Receipts with no invoice number still carry an order or confirmation number
+  '\\b(?:Order|Confirmation)\\s*(?:number|no\\.?|ID|#)\\s*(?:is\\s+)?[:#\\-]?\\s*' + ID_TOKEN,
   '\\bInv(?:oice)?[.\\s#:]+' + ID_TOKEN
 ].map(function(p) { return new RegExp(p, 'i'); });
 
@@ -117,6 +119,7 @@ var MONEY = '(-?)(?:(?:' + CURRENCY_MARK + '\\s*){1,2}(-?' + NUMBER + ')|(-?\\d[
 var AMOUNT_PATTERNS = [
   '(?:total\\s+)?(?:amount|balance|total)\\s+(?:due|payable)',
   '(?:total\\s+)?(?:amount|total)\\s+(?:paid|charged)',
+  'you\\s+(?:paid|were\\s+charged)',
   '(?:grand|invoice)\\s+total',
   '(?<!\\bsub[\\s\\-])total(?:\\s+amount)?',
   'amount',
@@ -124,6 +127,16 @@ var AMOUNT_PATTERNS = [
 ].map(function(label) {
   return new RegExp('\\b' + label + '(?:\\s+in\\s+[A-Z]{3})?\\s*(?:\\([A-Z]{3}\\)\\s*)?(?::\\s*|-\\s+)?' + MONEY, 'gi');
 });
+
+// PDF text often lists a table's labels first and its values after:
+// "Subtotal Tax Total ... $90.00 $9.00 $99.00". The last value of that run is the total.
+// A mark belongs to the number after it when there is one, so "ID 00-0000000 $72.00" reads as $72.00.
+var MONEY_TOKEN = '-?(?:' + CURRENCY_MARK + '\\s*-?' + NUMBER + '|' + NUMBER + '\\s*' + CURRENCY_MARK + '(?!\\s*-?\\d))';
+var NOT_MONEY = '(?:(?!' + MONEY_TOKEN + ')[\\s\\S])';
+var STACKED_TOTAL_PATTERN = new RegExp('\\bsub[\\s\\-]?total\\b' + NOT_MONEY + '{0,40}?\\btax\\b' + NOT_MONEY +
+  '{0,40}?\\btotal\\b' + NOT_MONEY + '{0,400}?((?:' + MONEY_TOKEN + '\\s*){2,})', 'gi');
+// AMOUNT_PATTERNS index of the plain "total" label; the stacked table is tried just before it.
+var PLAIN_TOTAL_INDEX = AMOUNT_PATTERNS.findIndex(function(p) { return p.source.indexOf('sub[') !== -1; });
 
 // Script-scoped log buffer (flushed to Logs sheet at end of run)
 var logBuffer_ = [];
@@ -433,6 +446,8 @@ function fetchAndSaveWorkspaceInvoices() {
           if (existingData.messageIds.has(messageId)) continue;
 
           var body = message.getPlainBody() || '';
+          // The allow-list above checks who sent the email; the row records who issued the invoice
+          senderEmail = vendorOf_(message.getFrom(), message.getSubject(), body);
           var invoiceNumber = extractInvoiceNumber_(message.getSubject()) || extractInvoiceNumber_(body);
 
           // Check before the slow PDF conversion when the number is already known
@@ -681,6 +696,21 @@ function extractEmailAddress_(fromField) {
 }
 
 /**
+ * Finds who issued the invoice. A forwarded email names the original sender in its body.
+ * @param {string} fromField - The raw From field value.
+ * @param {string} subject - The email subject.
+ * @param {string} body - The plain text body.
+ * @return {string} The vendor's email address, lower case.
+ */
+function vendorOf_(fromField, subject, body) {
+  if (/^\s*fwd?\s*:/i.test(subject || '')) {
+    var original = (body || '').match(/-{3,}\s*(?:Forwarded message|Original Message)\s*-{3,}[\s\S]{0,200}?\bFrom:[ \t]*([^\r\n]*@[^\r\n]*)/i);
+    if (original) return extractEmailAddress_(original[1]);
+  }
+  return extractEmailAddress_(fromField);
+}
+
+/**
  * Extracts an invoice number. The first matching pattern wins.
  * @param {string} text - Subject, email body or PDF text.
  * @return {string} The invoice number, or '' if none was found.
@@ -718,7 +748,8 @@ function extractVendorRef_(body) {
  * @return {string} The service name or 'N/A' if not found.
  */
 function extractService_(body) {
-  var match = body.match(/Service\s*[:\-]?\s*([\w\s]{1,50})/i);
+  // Only a line that starts with the label, so "customer service" in a sentence is not read
+  var match = body.match(/^[ \t]*Service\s*:[ \t]*(\S[^\r\n]{0,49})/im);
   return match && match[1] ? match[1].trim() : 'N/A';
 }
 
@@ -730,12 +761,32 @@ function extractService_(body) {
  */
 function extractAmountFromText_(text) {
   for (var i = 0; text && i < AMOUNT_PATTERNS.length; i++) {
+    if (i === PLAIN_TOTAL_INDEX) {
+      var stacked = extractStackedTotal_(text);
+      if (stacked) return stacked;
+    }
     var matches = Array.from(text.matchAll(AMOUNT_PATTERNS[i]));
     for (var j = 0; j < matches.length; j++) {
       var m = matches[j];
       var amount = parseMoney_(m[2] || m[3] || m[4]);
       if (amount) return m[1] ? -amount : amount;
     }
+  }
+  return 0;
+}
+
+/**
+ * Reads the total from a table whose labels come before its values.
+ * @param {string} text - The text to search.
+ * @return {number} The last value of the first such table, or 0 if there is none.
+ */
+function extractStackedTotal_(text) {
+  var tables = Array.from(text.matchAll(STACKED_TOTAL_PATTERN));
+  for (var i = 0; i < tables.length; i++) {
+    var values = tables[i][1].match(new RegExp(MONEY_TOKEN, 'gi'));
+    var last = values[values.length - 1];
+    var amount = parseMoney_(last.replace(/[^\d.,]/g, ''));
+    if (amount) return /-/.test(last) ? -amount : amount;
   }
   return 0;
 }

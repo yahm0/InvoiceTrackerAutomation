@@ -49,6 +49,14 @@ test('amounts', () => {
     ['Total: -$20.00', -20],
     ['Total tax $5.00\nGrand Total $55.00', 55],
     ['Total: 3 items', 0],
+    // Labels first, values after, as PDF text often comes out. The last value is the total.
+    ['Subtotal in USD Tax (10%) Total in USD $90.00 $9.00 $99.00', 99],
+    ['Example Suite Total in USD Summary for Jan 1 - Jan 31 Subtotal in USD Tax (0%) Total in USD\n' +
+      'Example LLC 1 Main St Springfield, ZZ 00000 Tax ID: 00-0000000 $72.00 $72.00 $0.00 $72.00 Page 1 of 2', 72],
+    ['Subtotal Tax Total\nNeed help? https://help.example/bills\n\u20ac50,00 \u20ac10,00 \u20ac60,00', 60],
+    ['Subtotal Tax Total 50,00 \u20ac 10,00 \u20ac 60,00 \u20ac', 60],
+    ['Subtotal Tax Total $90.00 $9.00 $99.00 Amount due $0.00', 99],
+    ['Subtotal Tax Total -$90.00 -$9.00 -$99.00', -99],
     ['No money here', 0],
     ['', 0]
   ];
@@ -65,9 +73,28 @@ test('invoice numbers', () => {
     ['Invoice No. 2026-01', '2026-01'],
     ['Receipt #1234-5678', '1234-5678'],
     ['Invoice 10045 from Example Co', '10045'],
+    ['Renewal receipt for order #5550001111.', '5550001111'],
+    ["Here's your confirmation for order number 5550002222. Review your receipt", '5550002222'],
+    ['Confirmation Number: 12345678', '12345678'],
+    ['Example Shop Order Confirmation', ''],
+    ['Invoice number: 9001 for order #5550003333', '9001'],
     [null, '']
   ];
   for (const [text, want] of cases) assert.strictEqual(app.extractInvoiceNumber_(text), want, String(text));
+});
+
+test('service is only read from a labelled line', () => {
+  assert.strictEqual(app.extractService_('Service: Hosting plan\nTotal: $5.00'), 'Hosting plan');
+  assert.strictEqual(app.extractService_('This is a service announcement to update you'), 'N/A');
+  assert.strictEqual(app.extractService_('the products and/or services listed below'), 'N/A');
+});
+
+test('a forwarded email is recorded under the original sender', () => {
+  const fwd = '---------- Forwarded message ---------\nFrom: Example Shop <receipts@shop.example>\nDate: Tue\nSubject: Receipt\n';
+  assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'Fwd: Your Example Shop receipt #1111-2222', fwd), 'receipts@shop.example');
+  assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'FW: Receipt', '-----Original Message-----\nFrom: billing@shop.example\n'), 'billing@shop.example');
+  assert.strictEqual(app.vendorOf_('Me <me@example.com>', 'Fwd: Receipt', 'no header here'), 'me@example.com');
+  assert.strictEqual(app.vendorOf_('Shop <billing@shop.example>', 'Receipt', fwd), 'billing@shop.example', 'not a forward');
 });
 
 test('currency', () => {
@@ -144,7 +171,12 @@ test('full run records each invoice once', () => {
     message('m2', 'billing@design.example', 'Invoice #1001', 'Total: $55.00', [attachment('invoice.pdf', 'design')]),
     message('m3', 'billing@cloud.example', 'Your invoice is ready', 'Invoice number is in the PDF.', [attachment('c.pdf', 'Invoice number: 777\nTotal in USD\n$72.00')]),
     message('m4', 'billing@host.example', 'Reminder: Invoice #1001', 'Total: $100.00'),
-    message('m5', 'billing@portal.example', 'New bill available', 'Log in to view it.')
+    message('m5', 'billing@portal.example', 'New bill available', 'Log in to view it.'),
+    message('m6', 'billing@suite.example', 'Your invoice is available', 'Your monthly invoice is attached.',
+      [attachment('s.pdf', 'Invoice number: 888 Total in USD Summary Subtotal in USD Tax (0%) Total in USD Example LLC $84.00 $84.00 $0.00 $84.00')]),
+    message('m7', 'Me <me@example.com>', 'Fwd: Your Example Shop receipt #1111-2222',
+      '---------- Forwarded message ---------\nFrom: Example Shop <receipts@shop.example>\n\nYou paid $49.99'),
+    message('m8', 'orders@domains.example', 'Renewal receipt for order #5550001111.', 'Subtotal: $80.98\nTax: $0.00\nTotal: $80.98')
   ]);
   w.run();
 
@@ -152,13 +184,16 @@ test('full run records each invoice once', () => {
     ['billing@host.example', '1001', 100],
     ['billing@design.example', '1001', 55],
     ['billing@cloud.example', '777', 72],
-    ['billing@portal.example', 'NEEDS REVIEW', 0]
+    ['billing@portal.example', 'NEEDS REVIEW', 0],
+    ['billing@suite.example', '888', 84],
+    ['receipts@shop.example', '1111-2222', 49.99],
+    ['orders@domains.example', '5550001111', 80.98]
   ]);
-  assert.strictEqual(Object.keys(w.files).length, 3, 'same-named attachments stay separate');
+  assert.strictEqual(Object.keys(w.files).length, 4, 'same-named attachments stay separate');
   assert.strictEqual(Object.keys(w.docs).length, 0, 'temporary Docs are trashed');
   assert.match(w.mail[0].subject, /Success/);
 
   w.run();
-  assert.strictEqual(w.rows().length, 4, 'second run adds nothing');
+  assert.strictEqual(w.rows().length, 7, 'second run adds nothing');
   assert.strictEqual(w.mail.length, 1, 'and sends no email');
 });
